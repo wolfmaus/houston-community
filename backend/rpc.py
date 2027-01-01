@@ -4705,6 +4705,52 @@ def _method_runtime_tempo_status(context: BackendContext, params: dict[str, Any]
     return {"tempo": _recorder8_service(context).tempo_status()}
 
 
+_REMOTE_MIDI_KINDS = {0xB0: ("ControlChange", 3), 0xC0: ("ProgramChange", 2)}
+
+
+def _method_runtime_midi_receive(context: BackendContext, params: dict[str, Any]) -> dict[str, Any]:
+    """Accept one Program Change or Control Change from a network client.
+
+    The message joins Houston's MIDI event stream exactly like a decoded MIDI IN
+    event, so the receive channel, MIDI In mode and the live MIDI map all apply.
+    Only channel PC and CC are accepted; clock and SysEx are refused.
+    """
+
+    raw = params.get("bytes")
+    if not isinstance(raw, list) or not all(isinstance(b, int) and not isinstance(b, bool) for b in raw):
+        raise RpcError("bytes must be a list of integers.")
+    if not raw:
+        raise RpcError("bytes is empty.")
+    status = raw[0]
+    if not 0x80 <= status <= 0xEF:
+        raise RpcError("Only channel Program Change and Control Change messages are accepted.")
+    kind_info = _REMOTE_MIDI_KINDS.get(status & 0xF0)
+    if kind_info is None:
+        raise RpcError("Only channel Program Change and Control Change messages are accepted.")
+    kind, length = kind_info
+    if len(raw) != length or not all(0 <= b <= 0x7F for b in raw[1:]):
+        raise RpcError(f"{kind} needs {length - 1} data byte(s) between 0 and 127.")
+    channel = (status & 0x0F) + 1
+    fields: dict[str, int | str] = {"ch": channel, "status": status, "source": "network"}
+    if kind == "ProgramChange":
+        fields["program"] = raw[1]
+    else:
+        fields["cc"] = raw[1]
+        fields["value"] = raw[2]
+    from types import SimpleNamespace
+    from .artemis_acp_runtime import publish_midi_event
+
+    publish_midi_event(SimpleNamespace(
+        kind=kind,
+        line="NET RX " + " ".join(f"{b:02X}" for b in raw),
+        timestamp=monotonic_ns() / 1e9,
+        fields=fields,
+        data=tuple(raw),
+        source="network",
+    ))
+    return {"accepted": True, "kind": kind, "channel": channel}
+
+
 def _method_runtime_tempo_set(context: BackendContext, params: dict[str, Any]) -> dict[str, Any]:
     if "bpm" not in params:
         raise RpcError("bpm is required.")
@@ -5857,6 +5903,7 @@ METHODS = {
     "runtime.presetMidi.send": _method_runtime_preset_midi_send,
     "runtime.midiReceiveMode.set": _method_runtime_midi_receive_mode_set,
     "runtime.tempo.status": _method_runtime_tempo_status,
+    "runtime.midi.receive": _method_runtime_midi_receive,
     "runtime.tempo.set": _method_runtime_tempo_set,
     "runtime.midiClockOutput.status": _method_runtime_midi_clock_output_status,
     "runtime.midiClockOutput.start": _method_runtime_midi_clock_output_start,
